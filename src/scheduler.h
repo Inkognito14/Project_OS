@@ -33,12 +33,12 @@ typedef enum {
 
 typedef struct {
     int        seq;                    /* Monotonically increasing sequence number */
-    char       id[MAX_ID_LEN];         /* e.g. "T1-1" */
+    char       id[MAX_ID_LEN];         /* Unique job ID, e.g. "T1-1" */
     char       cmd[MAX_CMD_LEN];       /* Shell command string */
     int        timeout;                /* Timeout in seconds (>= 1) */
     int        priority;               /* Base priority 0..9 (9 = highest, 0 = default) */
     JobState   state;                  /* Current job state */
-    int        exit_code;              /* Exit code (for DONE) or signal (for KILLED SIGNAL) */
+    int        exit_code;              /* Exit code (DONE) or signal (KILLED SIGNAL) */
     int        worker_id;              /* Assigned worker ID when RUNNING, else -1 */
     time_t     enqueue_time;           /* Timestamp when job entered QUEUED */
     int        has_output;             /* 1 if output file was written */
@@ -48,46 +48,61 @@ typedef struct {
     Job             jobs[MAX_JOBS];
     int             count;             /* Number of jobs currently in table */
     int             next_seq;          /* Next sequence number to issue (never reused) */
-    SchedPolicy     policy;
-    char            team_id[16];
-    pthread_mutex_t lock;
-    pthread_cond_t  cond;              /* Signaled when a new job is queued or server shuts down */
-    int             shutdown;          /* Set to 1 on SIGTERM to wake waiting threads */
+    SchedPolicy     policy;            /* Active scheduling policy */
+    char            team_id[16];       /* Team prefix for job IDs */
+    pthread_mutex_t lock;              /* Protects all fields of the job table */
+    pthread_cond_t  cond;              /* Signaled on new queued job or shutdown */
+    int             shutdown;          /* Set to 1 on SIGTERM */
 } Scheduler;
 
-/* Lifecycle */
+/* Initialize scheduler state, mutex, and condition variable. */
 int  scheduler_init(Scheduler *s, SchedPolicy policy, const char *team_id);
+
+/* Destroy scheduler synchronization primitives on shutdown. */
 void scheduler_destroy(Scheduler *s);
+
+/* Mark scheduler as shutting down and wake any waiting threads. */
 void scheduler_signal_shutdown(Scheduler *s);
+
+/* Return human-readable name of the active scheduling policy. */
 const char *scheduler_policy_name(SchedPolicy policy);
 
-/* Core synchronized queue & job table operations */
+/* Validate and insert a new QUEUED job into the synchronized table. */
 int  scheduler_submit(Scheduler *s, const char *cmd, int timeout, int priority,
                       char *out_id, size_t out_id_size);
 
-/* Single state-change entry point (Details 1 §7 & Details 2 §2-3).
- * All state transitions go through this function while holding s->lock. */
+/* Thread-safe single entry point for changing a job's state. */
 int  scheduler_set_state(Scheduler *s, const char *id, JobState new_state,
                          int code_or_sig, int worker_id);
 
-/* Pick next QUEUED job according to active policy (FIFO or Priority-with-Aging),
- * transition it to RUNNING, and copy its snapshot to out_job.
- * Returns 1 if a job was dispatched, 0 if none available. */
+/* Select the next QUEUED job by policy, mark it RUNNING, and return a copy. */
 int  scheduler_dispatch_next(Scheduler *s, int worker_id, Job *out_job,
                              int *out_eff_priority, long *out_wait_sec);
 
-/* Query & control */
+/* Format a job's current status string (or "<id> UNKNOWN" if not found). */
 int  scheduler_format_status(Scheduler *s, const char *id, char *buf, size_t size);
+
+/* Cancel a QUEUED or RUNNING job; reports if it was running or already finished. */
 int  scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
                       int *out_worker_id, int *out_already_finished);
+
+/* Check whether a job exists and has reached a terminal state. */
 int  scheduler_is_finished(Scheduler *s, const char *id, int *out_found);
+
+/* Move all RUNNING jobs assigned to a disconnected worker back to QUEUED. */
 void scheduler_requeue_worker_jobs(Scheduler *s, int worker_id);
 
-/* Journal serialization helpers (Details 1 §7 & Details 2 §3) */
+/* Serialize a job submission into a single-line journal entry. */
 void scheduler_format_submit_line(const Job *job, char *buf, size_t size);
+
+/* Serialize a job state transition into a single-line journal entry. */
 void scheduler_format_state_line(const char *id, JobState state, int code_or_sig,
                                  char *buf, size_t size);
+
+/* Replay one journal line into memory during startup without writing to disk. */
 int  scheduler_apply_journal_line(Scheduler *s, const char *line);
+
+/* Requeue all jobs left in RUNNING state after replaying the journal. */
 void scheduler_requeue_all_running(Scheduler *s);
 
 #endif /* SCHEDULER_H */

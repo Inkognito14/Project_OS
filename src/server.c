@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define MAX_WORKERS    64
@@ -21,12 +22,12 @@
 #define POLL_STEP_MS   200
 
 typedef struct {
-    int             id;
-    int             fd;
-    int             active;
-    int             max_slots;
-    int             free_slots;
-    pthread_mutex_t write_lock;
+    int             id;            /* Unique worker ID assigned by server */
+    int             fd;            /* Persistent TCP socket to worker */
+    int             active;        /* 1 if slot is occupied by a live worker */
+    int             max_slots;     /* Worker capacity K announced on registration */
+    int             free_slots;    /* Currently available execution slots (0..K) */
+    pthread_mutex_t write_lock;    /* Serializes writes to this worker's socket */
 } WorkerConn;
 
 typedef struct {
@@ -41,12 +42,23 @@ static WorkerConn            g_workers[MAX_WORKERS];
 static pthread_mutex_t       g_workers_lock = PTHREAD_MUTEX_INITIALIZER;
 static int                   g_next_worker_id = 1;
 
+/* Signal handler for SIGTERM/SIGINT: triggers graceful server shutdown. */
 static void handle_sigterm(int sig) {
     (void)sig;
     g_running = 0;
 }
 
-/* Write all bytes reliably despite partial writes or EINTR. */
+/* Signal handler for SIGCHLD: reaps any terminated child processes without blocking. */
+static void handle_sigchld(int sig) {
+    (void)sig;
+    int saved_errno = errno;
+    while (waitpid(-1, NULL, WNOHANG) > 0) {
+        /* Reap all finished child processes to prevent zombies */
+    }
+    errno = saved_errno;
+}
+
+/* Write all len bytes to fd, retrying on partial writes or EINTR. */
 static int write_all(int fd, const void *buf, size_t len) {
     const char *p = (const char *)buf;
     size_t sent = 0;
@@ -62,7 +74,7 @@ static int write_all(int fd, const void *buf, size_t len) {
     return 0;
 }
 
-/* Read exact number of bytes reliably despite partial reads or EINTR. */
+/* Read exactly len bytes from fd using poll() so shutdown is never blocked. */
 static int read_exact(int fd, void *buf, size_t len) {
     char *p = (char *)buf;
     size_t got = 0;
@@ -85,15 +97,13 @@ static int read_exact(int fd, void *buf, size_t len) {
             if (errno == EINTR) continue;
             return -1;
         }
-        if (n == 0) return -1; /* EOF */
+        if (n == 0) return -1;
         got += (size_t)n;
     }
     return 0;
 }
 
-/* Read a single '\n'-terminated line in a loop (one write != one read).
- * Uses poll() so idle clients never block SIGTERM shutdown or other clients.
- * Returns line length (>= 0) on success, -1 on EOF/error/shutdown. */
+/* Read one newline-terminated line in a loop; returns length or -1 on EOF/shutdown. */
 static ssize_t read_line(int fd, char *buf, size_t max_len) {
     size_t pos = 0;
     while (pos + 1 < max_len) {
@@ -117,7 +127,7 @@ static ssize_t read_line(int fd, char *buf, size_t max_len) {
             return -1;
         }
         if (n == 0) {
-            if (pos == 0) return -1; /* Clean EOF */
+            if (pos == 0) return -1;
             break;
         }
         if (c == '\n') {
@@ -131,6 +141,7 @@ static ssize_t read_line(int fd, char *buf, size_t max_len) {
     return (ssize_t)pos;
 }
 
+/* Send a single text line followed by '\n' to fd. */
 static int send_line(int fd, const char *line) {
     size_t len = strlen(line);
     if (write_all(fd, line, len) < 0) return -1;
@@ -138,6 +149,7 @@ static int send_line(int fd, const char *line) {
     return 0;
 }
 
+/* Send a line to a worker while holding its dedicated write mutex. */
 static int send_worker_line(WorkerConn *w, const char *line) {
     pthread_mutex_lock(&w->write_lock);
     int rc = send_line(w->fd, line);
@@ -145,7 +157,7 @@ static int send_worker_line(WorkerConn *w, const char *line) {
     return rc;
 }
 
-/* Save job output to out/<id>.out (creates out/ directory if needed). */
+/* Save captured job output to out/<id>.out before marking the job finished. */
 static void save_job_output(const char *id, const char *data, size_t len) {
     mkdir("out", 0755);
     char path[256];
@@ -158,21 +170,38 @@ static void save_job_output(const char *id, const char *data, size_t len) {
     fclose(fp);
 }
 
-/* Try to match QUEUED jobs to any worker with free slots. */
-static void dispatch_available_jobs(void) {
-    for (;;) {
-        WorkerConn *target = NULL;
+/* Select the active worker with the most free slots and reserve one slot atomically. */
+static WorkerConn *reserve_worker_slot(void) {
+    WorkerConn *best = NULL;
 
-        pthread_mutex_lock(&g_workers_lock);
-        for (int i = 0; i < MAX_WORKERS; i++) {
-            if (g_workers[i].active && g_workers[i].free_slots > 0) {
-                target = &g_workers[i];
-                target->free_slots--; /* Reserve slot before dispatching */
-                break;
+    pthread_mutex_lock(&g_workers_lock);
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        if (g_workers[i].active && g_workers[i].free_slots > 0) {
+            if (!best || g_workers[i].free_slots > best->free_slots) {
+                best = &g_workers[i];
             }
         }
-        pthread_mutex_unlock(&g_workers_lock);
+    }
+    if (best) {
+        best->free_slots--;
+    }
+    pthread_mutex_unlock(&g_workers_lock);
+    return best;
+}
 
+/* Release one execution slot on worker w without exceeding its capacity K. */
+static void release_worker_slot(WorkerConn *w) {
+    pthread_mutex_lock(&g_workers_lock);
+    if (w->active && w->free_slots < w->max_slots) {
+        w->free_slots++;
+    }
+    pthread_mutex_unlock(&g_workers_lock);
+}
+
+/* Dispatch QUEUED jobs to workers with free slots while respecting each worker's K. */
+static void dispatch_available_jobs(void) {
+    for (;;) {
+        WorkerConn *target = reserve_worker_slot();
         if (!target) {
             return;
         }
@@ -181,25 +210,17 @@ static void dispatch_available_jobs(void) {
         int eff_prio = 0;
         long wait_sec = 0;
         if (!scheduler_dispatch_next(&g_sched, target->id, &job, &eff_prio, &wait_sec)) {
-            /* No QUEUED jobs left: release reserved slot */
-            pthread_mutex_lock(&g_workers_lock);
-            if (target->active) {
-                target->free_slots++;
-            }
-            pthread_mutex_unlock(&g_workers_lock);
+            /* No QUEUED jobs left: return the reserved slot */
+            release_worker_slot(target);
             return;
         }
 
         char msg[LINE_BUF_SIZE];
         snprintf(msg, sizeof(msg), "RUN %s %d %s", job.id, job.timeout, job.cmd);
         if (send_worker_line(target, msg) < 0) {
-            /* Worker write failed: requeue job and restore slot */
+            /* Failed to send to worker: requeue the job and restore slot */
             scheduler_set_state(&g_sched, job.id, JOB_QUEUED, 0, -1);
-            pthread_mutex_lock(&g_workers_lock);
-            if (target->active) {
-                target->free_slots++;
-            }
-            pthread_mutex_unlock(&g_workers_lock);
+            release_worker_slot(target);
             return;
         }
 
@@ -209,9 +230,10 @@ static void dispatch_available_jobs(void) {
     }
 }
 
-/* Register a worker slot in g_workers[]. */
+/* Register a new worker with capacity K in the worker pool. */
 static WorkerConn *register_worker(int fd, int k_slots) {
     if (k_slots < 1) k_slots = 1;
+
     pthread_mutex_lock(&g_workers_lock);
     for (int i = 0; i < MAX_WORKERS; i++) {
         if (!g_workers[i].active) {
@@ -229,19 +251,35 @@ static WorkerConn *register_worker(int fd, int k_slots) {
     return NULL;
 }
 
+/* Remove a disconnected worker, requeue its RUNNING jobs, and dispatch to others. */
 static void unregister_worker(WorkerConn *w) {
     int wid = w->id;
     pthread_mutex_lock(&g_workers_lock);
     w->active = 0;
     w->fd = -1;
     w->free_slots = 0;
+    w->max_slots = 0;
     pthread_mutex_destroy(&w->write_lock);
     pthread_mutex_unlock(&g_workers_lock);
 
     scheduler_requeue_worker_jobs(&g_sched, wid);
-    dispatch_available_jobs();
+    if (g_running) {
+        dispatch_available_jobs();
+    }
 }
 
+/* Shut down all active worker sockets so worker threads exit promptly on SIGTERM. */
+static void shutdown_all_workers(void) {
+    pthread_mutex_lock(&g_workers_lock);
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        if (g_workers[i].active && g_workers[i].fd >= 0) {
+            shutdown(g_workers[i].fd, SHUT_RDWR);
+        }
+    }
+    pthread_mutex_unlock(&g_workers_lock);
+}
+
+/* Send a CANCEL command to the worker currently running job_id. */
 static void notify_worker_cancel(int worker_id, const char *job_id) {
     char msg[128];
     snprintf(msg, sizeof(msg), "CANCEL %s", job_id);
@@ -256,7 +294,7 @@ static void notify_worker_cancel(int worker_id, const char *job_id) {
     pthread_mutex_unlock(&g_workers_lock);
 }
 
-/* Persistent loop for a connected worker. */
+/* Handle a persistent worker connection: register K, receive REPORTs, free slots. */
 static void handle_worker_session(int fd, int k_slots, const char *ip, int port) {
     WorkerConn *w = register_worker(fd, k_slots);
     if (!w) {
@@ -264,8 +302,11 @@ static void handle_worker_session(int fd, int k_slots, const char *ip, int port)
         return;
     }
 
-    printf("server: worker %d connected (%s:%d, K=%d)\n", w->id, ip, port, k_slots);
-    send_worker_line(w, "OK");
+    printf("server: worker %d connected (%s:%d, K=%d)\n", w->id, ip, port, w->max_slots);
+    if (send_worker_line(w, "OK") < 0) {
+        unregister_worker(w);
+        return;
+    }
     dispatch_available_jobs();
 
     char line[LINE_BUF_SIZE];
@@ -330,12 +371,7 @@ static void handle_worker_session(int fd, int k_slots, const char *ip, int port)
                 scheduler_format_status(&g_sched, id, status_str, sizeof(status_str));
                 printf("server: job finished %s\n", status_str);
 
-                pthread_mutex_lock(&g_workers_lock);
-                if (w->active && w->free_slots < w->max_slots) {
-                    w->free_slots++;
-                }
-                pthread_mutex_unlock(&g_workers_lock);
-
+                release_worker_slot(w);
                 dispatch_available_jobs();
             }
         }
@@ -345,14 +381,13 @@ static void handle_worker_session(int fd, int k_slots, const char *ip, int port)
     unregister_worker(w);
 }
 
-/* Handle SUBMIT <timeout> [priority] <command> */
+/* Parse SUBMIT <timeout> [priority] <cmd>, enqueue the job, and trigger dispatch. */
 static void handle_submit_cmd(int fd, const char *args) {
     int timeout = 0;
     int priority = 0;
     int consumed = 0;
     const char *cmd = NULL;
 
-    /* Try: SUBMIT <timeout> <priority> <cmd> */
     char token2[64];
     int c1 = 0, c2 = 0;
     if (sscanf(args, "%d %n", &timeout, &c1) != 1 || c1 <= 0 || timeout < 1) {
@@ -397,6 +432,7 @@ static void handle_submit_cmd(int fd, const char *args) {
     dispatch_available_jobs();
 }
 
+/* Handle STATUS <id> and reply with the job's current state line. */
 static void handle_status_cmd(int fd, const char *args) {
     char id[MAX_ID_LEN];
     if (sscanf(args, "%31s", id) != 1) {
@@ -408,6 +444,7 @@ static void handle_status_cmd(int fd, const char *args) {
     send_line(fd, resp);
 }
 
+/* Handle CANCEL <id>, update job state, and notify the worker if job was running. */
 static void handle_cancel_cmd(int fd, const char *args) {
     char id[MAX_ID_LEN];
     if (sscanf(args, "%31s", id) != 1) {
@@ -439,6 +476,7 @@ static void handle_cancel_cmd(int fd, const char *args) {
     send_line(fd, resp);
 }
 
+/* Handle FETCH <id> and stream the saved output file with a length prefix. */
 static void handle_fetch_cmd(int fd, const char *args) {
     char id[MAX_ID_LEN];
     if (sscanf(args, "%31s", id) != 1) {
@@ -487,8 +525,7 @@ static void handle_fetch_cmd(int fd, const char *args) {
     fclose(fp);
 }
 
-/* Thread entry point for each accepted TCP connection.
- * Detached immediately so resources are reclaimed with zero leaks. */
+/* Detached thread entry point for each accepted TCP client or worker connection. */
 static void *connection_thread(void *arg) {
     ClientArg *ca = (ClientArg *)arg;
     int fd = ca->fd;
@@ -525,6 +562,7 @@ static void *connection_thread(void *arg) {
     return NULL;
 }
 
+/* Create, bind (INADDR_ANY + SO_REUSEADDR), and listen on the server TCP socket. */
 static int create_listen_socket(int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -532,6 +570,7 @@ static int create_listen_socket(int port) {
         return -1;
     }
 
+    /* Allow immediate server restart on the same port after SIGTERM */
     int opt = 1;
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
         perror("setsockopt(SO_REUSEADDR)");
@@ -542,7 +581,7 @@ static int create_listen_socket(int port) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY); /* Listen on all interfaces */
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons((uint16_t)port);
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -559,8 +598,9 @@ static int create_listen_socket(int port) {
     return fd;
 }
 
+/* Parse CLI args, set signal handlers, accept connections, and shut down cleanly. */
 int main(int argc, char *argv[]) {
-    /* Flush every log line immediately (even when stdout is redirected) */
+    /* Line-buffer stdout so every event log flushes immediately */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
     if (argc < 2 || argc > 3) {
@@ -576,7 +616,7 @@ int main(int argc, char *argv[]) {
     }
     int port = (int)port_val;
 
-    /* Default to Priority-with-Aging; allow switching to FIFO via argv[2] or SCHED_POLICY env */
+    /* Default to Priority-with-Aging; allow FIFO via argv[2] or SCHED_POLICY env */
     SchedPolicy policy = POLICY_PRIORITY_AGING;
     const char *policy_str = (argc == 3) ? argv[2] : getenv("SCHED_POLICY");
     if (policy_str) {
@@ -596,17 +636,25 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Ignore SIGPIPE so broken client/worker sockets never kill the server */
+    /* Ignore SIGPIPE so disconnected peers never terminate the server */
     signal(SIGPIPE, SIG_IGN);
 
-    /* Clean shutdown on SIGTERM / SIGINT (without SA_RESTART so poll/accept returns promptly) */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_sigterm;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
+    /* Install SIGTERM/SIGINT handler for graceful shutdown within 2 seconds */
+    struct sigaction sa_term;
+    memset(&sa_term, 0, sizeof(sa_term));
+    sa_term.sa_handler = handle_sigterm;
+    sigemptyset(&sa_term.sa_mask);
+    sa_term.sa_flags = 0;
+    sigaction(SIGTERM, &sa_term, NULL);
+    sigaction(SIGINT, &sa_term, NULL);
+
+    /* Install SIGCHLD reaper to ensure zero zombie child processes */
+    struct sigaction sa_chld;
+    memset(&sa_chld, 0, sizeof(sa_chld));
+    sa_chld.sa_handler = handle_sigchld;
+    sigemptyset(&sa_chld.sa_mask);
+    sa_chld.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &sa_chld, NULL);
 
     int listen_fd = create_listen_socket(port);
     if (listen_fd < 0) {
@@ -657,13 +705,13 @@ int main(int argc, char *argv[]) {
         pthread_detach(tid);
     }
 
-    /* Clean shutdown sequence (Details 1 §4.4: close listening socket, exit within 2s) */
+    /* Graceful shutdown: close listening socket, wake workers/threads, exit < 2s */
     printf("server: shutting down\n");
     close(listen_fd);
+    shutdown_all_workers();
     scheduler_signal_shutdown(&g_sched);
 
-    /* Give detached threads a brief moment to notice g_running == 0 and close their FDs */
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000000L }; /* 250ms */
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000000L }; /* 250 ms */
     nanosleep(&ts, NULL);
 
     scheduler_destroy(&g_sched);

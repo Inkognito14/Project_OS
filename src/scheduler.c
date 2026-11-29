@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Find a job by ID in the table (caller must hold s->lock). */
 static Job *find_job_locked(Scheduler *s, const char *id) {
     for (int i = 0; i < s->count; i++) {
         if (strcmp(s->jobs[i].id, id) == 0) {
@@ -13,19 +14,22 @@ static Job *find_job_locked(Scheduler *s, const char *id) {
     return NULL;
 }
 
+/* Return 1 if the job state is final (cannot transition further). */
 static int is_terminal_state(JobState st) {
     return st == JOB_DONE || st == JOB_KILLED_TIMEOUT ||
            st == JOB_KILLED_SIGNAL || st == JOB_CANCELLED;
 }
 
+/* Return a readable string for the given scheduling policy. */
 const char *scheduler_policy_name(SchedPolicy policy) {
     switch (policy) {
         case POLICY_FIFO:           return "FIFO";
         case POLICY_PRIORITY_AGING: return "PRIORITY_AGING";
-        default:                   return "UNKNOWN";
+        default:                    return "UNKNOWN";
     }
 }
 
+/* Initialize the job table, sequence counter, policy, and sync primitives. */
 int scheduler_init(Scheduler *s, SchedPolicy policy, const char *team_id) {
     memset(s, 0, sizeof(*s));
     s->count = 0;
@@ -49,11 +53,13 @@ int scheduler_init(Scheduler *s, SchedPolicy policy, const char *team_id) {
     return 0;
 }
 
+/* Release the scheduler's mutex and condition variable. */
 void scheduler_destroy(Scheduler *s) {
     pthread_cond_destroy(&s->cond);
     pthread_mutex_destroy(&s->lock);
 }
 
+/* Set the shutdown flag and wake all threads waiting on s->cond. */
 void scheduler_signal_shutdown(Scheduler *s) {
     pthread_mutex_lock(&s->lock);
     s->shutdown = 1;
@@ -61,11 +67,13 @@ void scheduler_signal_shutdown(Scheduler *s) {
     pthread_mutex_unlock(&s->lock);
 }
 
+/* Format a SUBMIT journal line for a job record. */
 void scheduler_format_submit_line(const Job *job, char *buf, size_t size) {
     snprintf(buf, size, "SUBMIT %s %d %d %s",
              job->id, job->timeout, job->priority, job->cmd);
 }
 
+/* Format a STATE journal line for a state transition. */
 void scheduler_format_state_line(const char *id, JobState state, int code_or_sig,
                                  char *buf, size_t size) {
     switch (state) {
@@ -90,8 +98,8 @@ void scheduler_format_state_line(const char *id, JobState state, int code_or_sig
     }
 }
 
-/* Internal single-point state mutator (caller holds s->lock).
- * Part 2 journal hook: call journal_append(jfd, line) right here BEFORE mutating job->state. */
+/* Single internal state mutator (caller holds s->lock).
+ * Part 2 hook: call journal_append(jfd, line) here before updating job->state. */
 static int set_state_locked(Scheduler *s, Job *job, JobState new_state,
                             int code_or_sig, int worker_id) {
     (void)s;
@@ -113,6 +121,7 @@ static int set_state_locked(Scheduler *s, Job *job, JobState new_state,
     return 0;
 }
 
+/* Thread-safe wrapper to change a job's state by ID. */
 int scheduler_set_state(Scheduler *s, const char *id, JobState new_state,
                         int code_or_sig, int worker_id) {
     pthread_mutex_lock(&s->lock);
@@ -125,6 +134,7 @@ int scheduler_set_state(Scheduler *s, const char *id, JobState new_state,
     return rc;
 }
 
+/* Add a new job to the table as QUEUED and assign its unique team-prefixed ID. */
 int scheduler_submit(Scheduler *s, const char *cmd, int timeout, int priority,
                      char *out_id, size_t out_id_size) {
     if (!cmd || cmd[0] == '\0' || timeout < 1) {
@@ -149,7 +159,7 @@ int scheduler_submit(Scheduler *s, const char *cmd, int timeout, int priority,
     job->worker_id = -1;
     job->enqueue_time = time(NULL);
 
-    /* Part 2 journal hook: journal_append(jfd, submit_line) before committing */
+    /* Part 2 hook: append SUBMIT line to journal before committing */
     set_state_locked(s, job, JOB_QUEUED, 0, -1);
     s->count++;
 
@@ -162,9 +172,7 @@ int scheduler_submit(Scheduler *s, const char *cmd, int timeout, int priority,
     return 0;
 }
 
-/* Compute effective priority for Priority-with-Aging policy:
- *   eff_priority = base_priority + (wait_seconds / AGING_INTERVAL_SEC)
- * This guarantees that low-priority jobs gradually climb in priority and never starve. */
+/* Compute effective priority with aging so waiting low-priority jobs never starve. */
 static int compute_effective_priority(const Job *job, time_t now, long *out_wait_sec) {
     long wait_sec = (now > job->enqueue_time) ? (long)(now - job->enqueue_time) : 0;
     if (out_wait_sec) {
@@ -174,6 +182,7 @@ static int compute_effective_priority(const Job *job, time_t now, long *out_wait
     return job->priority + aging_boost;
 }
 
+/* Select the next QUEUED job using FIFO or Priority-with-Aging and mark it RUNNING. */
 int scheduler_dispatch_next(Scheduler *s, int worker_id, Job *out_job,
                             int *out_eff_priority, long *out_wait_sec) {
     pthread_mutex_lock(&s->lock);
@@ -197,8 +206,7 @@ int scheduler_dispatch_next(Scheduler *s, int worker_id, Job *out_job,
                 best_wait = (now > j->enqueue_time) ? (long)(now - j->enqueue_time) : 0;
             }
         } else {
-            /* Priority with Aging: highest effective priority first;
-             * ties broken by oldest arrival (lowest seq). */
+            /* Priority with Aging: highest effective priority first, ties by FIFO */
             long wait_sec = 0;
             int eff = compute_effective_priority(j, now, &wait_sec);
             if (best_idx == -1 ||
@@ -233,13 +241,14 @@ int scheduler_dispatch_next(Scheduler *s, int worker_id, Job *out_job,
     return 1;
 }
 
+/* Format the status reply line for a job ID; returns 1 if found, 0 if UNKNOWN. */
 int scheduler_format_status(Scheduler *s, const char *id, char *buf, size_t size) {
     pthread_mutex_lock(&s->lock);
     Job *job = find_job_locked(s, id);
     if (!job) {
         snprintf(buf, size, "%s UNKNOWN", id);
         pthread_mutex_unlock(&s->lock);
-        return 0; /* not found */
+        return 0;
     }
 
     switch (job->state) {
@@ -263,9 +272,10 @@ int scheduler_format_status(Scheduler *s, const char *id, char *buf, size_t size
             break;
     }
     pthread_mutex_unlock(&s->lock);
-    return 1; /* found */
+    return 1;
 }
 
+/* Cancel a QUEUED or RUNNING job; returns 0 if UNKNOWN, 1 if found. */
 int scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
                      int *out_worker_id, int *out_already_finished) {
     if (out_was_running)      *out_was_running = 0;
@@ -276,7 +286,7 @@ int scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
     Job *job = find_job_locked(s, id);
     if (!job) {
         pthread_mutex_unlock(&s->lock);
-        return 0; /* UNKNOWN */
+        return 0;
     }
 
     if (is_terminal_state(job->state)) {
@@ -295,6 +305,7 @@ int scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
     return 1;
 }
 
+/* Return 1 if the job exists and is in a terminal state, 0 otherwise. */
 int scheduler_is_finished(Scheduler *s, const char *id, int *out_found) {
     pthread_mutex_lock(&s->lock);
     Job *job = find_job_locked(s, id);
@@ -309,6 +320,7 @@ int scheduler_is_finished(Scheduler *s, const char *id, int *out_found) {
     return fin;
 }
 
+/* Return all RUNNING jobs owned by a disconnected worker back to QUEUED. */
 void scheduler_requeue_worker_jobs(Scheduler *s, int worker_id) {
     pthread_mutex_lock(&s->lock);
     int requeued = 0;
@@ -324,6 +336,7 @@ void scheduler_requeue_worker_jobs(Scheduler *s, int worker_id) {
     pthread_mutex_unlock(&s->lock);
 }
 
+/* Apply a single journal line to in-memory state during recovery (no disk writes). */
 int scheduler_apply_journal_line(Scheduler *s, const char *line) {
     if (!line || line[0] == '\0') return -1;
 
@@ -388,6 +401,7 @@ int scheduler_apply_journal_line(Scheduler *s, const char *line) {
     return -1;
 }
 
+/* Reset any RUNNING jobs to QUEUED after replaying jobs.log on server startup. */
 void scheduler_requeue_all_running(Scheduler *s) {
     pthread_mutex_lock(&s->lock);
     for (int i = 0; i < s->count; i++) {

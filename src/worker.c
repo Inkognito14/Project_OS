@@ -85,22 +85,14 @@ void send_hello(void) {
     write_all(sock, buf, strlen(buf));
 }
 
-// Kill the job and everything it started
-void kill_job(struct job *j, int why){
-    // Specifying the reason it was killed 
-    if (j->why == KILL_NONE)
-    	j->why = why;
-    kill(-j->pid, SIGKILL);	// Kill the whole process group
+// Tell a server how a job ended, then send its output
+void send_report(const char *id, const char *state, const char *out, size_t len) {
+
 }
 
-// Cancel the job with a specified ID
+// Declared early for handle_line()
+void run_job(const char *id, const char *command, int timeout);
 void cancel_job(const char *id){
-    for (int i = 0; i < K; i++){
-    	if (jobs[i].active && strcmp(jobs[i].id, id) == 0){
-    	    kill_job(&jobs[i], KILL_CANCEL);
-    	}
-    }
-}
 
 // Handle a command from the server
 void handle_line(char *line){
@@ -120,15 +112,65 @@ void read_output(struct job *j) {
     while((n = read(j->out_fd, buf, sizeof buf)) > 0){
     	size_t room = OUT_LIMIT - j->out_len;	// How much room left in the buffer
     	size_t take = n;	// How many bytes we want to take
-    	if(take > room)	// Take only as much as you can fit
+    	if (take > room)	// Take only as much as you can fit
     	    take = room;
-    	if(j->out != NULL && take > 0){
+    	if (j->out != NULL && take > 0){
     	    memcpy(j->out + j->out_len, buf, take);	// Apends what's in the buffer to the end of j->out
     	    j->out_len += take;
     	}
     }
 }
 
+// ----------------------------------- RUNNING A JOB -------------------------------
+void run_job(const char *id, const char *command, int timeout){
+    struct job *j = null;
+    // Finding a free slot
+    for (int i=0; i < K; i++){
+    	if (!jobs[i].active){
+    	    j = &jobs[i];
+    	    break;
+    	}
+    }
+    // In case server sends more than K jobs
+    if (j == NULL){
+        fprintf(stderr, "worker: no free slot for %s\n", id);
+        send_report(id, "DONE 127", "", 0);       /* TODO: agree on an error reply */
+        return;
+    }
+    
+    int p[2];
+    if (pipe(p) == -1) { perror("pipe"); return; }
+    
+    pid_t pid = fork();
+    if (pid == -1) { perror("fork"); close(p[0]); close(p[1]); return; }
+    
+    // Chil becomes the job
+    if(pid == 0) {
+    	// Creates a process group with this processes's pid
+    	setpgid(0, 0);
+    }
+}
+
+// ------------------------ cancel, timeout, reaping, shutdown ----------ʕノ•ᴥ•ʔノ ︵ ┻━┻
+
+// Kill the job and everything it started
+void kill_job(struct job *j, int why){
+    // Specifying the reason it was killed 
+    if (j->why == KILL_NONE)
+    	j->why = why;
+    kill(-j->pid, SIGKILL);	// Kill the whole process group
+}
+
+// Cancel the job with a specified ID
+void cancel_job(const char *id){
+    for (int i = 0; i < K; i++){
+    	if (jobs[i].active && strcmp(jobs[i].id, id) == 0){
+    	    kill_job(&jobs[i], KILL_CANCEL);
+    	}
+    }
+}
+
+// -------------------------------- main ----------------------------------
 int main(int argc, char *argv[]){
     // So that fork doesn't print twice
     setvbuf(stdout, NULL, _IONBF, 0);

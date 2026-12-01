@@ -148,7 +148,58 @@ void run_job(const char *id, const char *command, int timeout){
     if(pid == 0) {
     	// Creates a process group with this processes's pid
     	setpgid(0, 0);
+    	
+    	set_handler(SIGPIPE, SIG_DFL);
+        set_handler(SIGTERM, SIG_DFL);
+        set_handler(SIGCHLD, SIG_DFL);
+        
+        // Closing read end of the pipe
+        close(p[0]);
+        close(sock);
+        // Closing both ends of the self pipe
+        close(sig_pipe[0]);
+        close(sig_pipe[1]);
+        
+        // Closing the read ends of the other running job's pipes
+        for (int i = 0; i < K; i++)
+            if (jobs[i].active && jobs[i].out_fd >= 0)
+                close(jobs[i].out_fd);
+            
+        // /dev/null/ is a special file that is always empty. We need it so that a job like cat does not wait for input that nobody will ever type
+        int devnull = open("/dev/null", O_RDONLY);
+        dup2(devnull, 0);
+        close(devnull);
+        
+        // Setting stdout and stderr to the pipe and then closing original. One pipe for them means the lines come out in the exact order te job wrote them
+        dup2(p[1], 1);
+        dup2(p[1], 2);
+        close(p[1]);
+        
+        // Replacing this process with the specified command
+        execl("/bin/sh", "sh", "-c", command, NULL);
+        // This runs only if execl fails. Using _exit() because exit() would flush a copy of the parent's buffer
+        _exit(127);
     }
+    
+    // Parent
+    setpgid(pid, pid);	// Making a group here if parent runs first
+    close(p[1]);	// Closing the write end
+    
+    // This command changes the property of the descriptor so that if the pipe is empty, read() returns -1 at once. We need it because our function read_output() reads in a loop until the pipe is empty. With a normal read() the last read() of the loop would freeze the whole worker while the job is still running.
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    
+    // From here on the job counts as running
+    j->active   = 1;
+    snprintf(j->id, sizeof j->id, "%s", id);	// Giving the job its id
+    
+    j->pid      = pid;
+    j->out_fd   = p[0];
+    j->deadline = now_ms() + (long long)timeout * 1000;
+    j->why      = KILL_NONE;
+    j->exited   = 0;
+    j->status   = 0;
+    j->out      = malloc(OUT_LIMIT);
+    j->out_len  = 0;
 }
 
 // ------------------------ cancel, timeout, reaping, shutdown ----------ʕノ•ᴥ•ʔノ ︵ ┻━┻

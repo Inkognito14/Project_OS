@@ -121,6 +121,20 @@ void read_output(struct job *j) {
     }
 }
 
+// Deciding state
+void decide_state(struct job *j, char *state, size_t size) {
+    if (j->why == KILL_TIMEOUT)
+        snprintf(state, size, "KILLED TIMEOUT");
+    else if (j->why == KILL_CANCEL)
+        snprintf(state, size, "CANCELLED");
+    else if (WIFEXITED(j->status))
+        snprintf(state, size, "DONE %d", WEXITSTATUS(j->status));
+    else if (WIFSIGNALED(j->status))
+        snprintf(state, size, "KILLED SIGNAL %d", WTERMSIG(j->status));
+    else
+        snprintf(state, size, "KILLED SIGNAL 0");     /* should not happen */
+}
+
 // ----------------------------------- RUNNING A JOB -------------------------------
 void run_job(const char *id, const char *command, int timeout){
     struct job *j = null;
@@ -202,6 +216,25 @@ void run_job(const char *id, const char *command, int timeout){
     j->out_len  = 0;
 }
 
+// Once the job's child has been reaped we grab its last output, report it to the server and free the slot
+void finish_job(struct job *j) {
+    char state[64];
+    // if the pipe is still open read and close it
+    if (j->out_fd >= 0) {
+        read_output(j);
+        // If the background process keeps the pip open, we do not wait
+        if (j->out_fd >= 0) { close(j->out_fd); j->out_fd = -1; }
+    }
+    decide_state(j, state, sizeof state);
+    char *output = "";	// if malloc() failed and there is no buffer, then send nothing
+    if (j->out != NULL)
+        output = j->out;
+    send_report(j->id, state, output, j->out_len);
+    free(j->out);
+    j->out = NULL;
+    j->active = 0;
+}
+
 // ------------------------ cancel, timeout, reaping, shutdown ----------ʕノ•ᴥ•ʔノ ︵ ┻━┻
 
 // Kill the job and everything it started
@@ -220,6 +253,33 @@ void cancel_job(const char *id){
     	}
     }
 }
+
+// Looking at every running job and checking if their time is up
+void check_timeouts(void) {
+    long long t = now_ms();
+    for (int i = 0; i < K; i++)
+	if (jobs[i].active && !jobs[i].exited && jobs[i].why == KILL_NONE && t >= jobs[i].deadline)
+            kill_job(&jobs[i], KILL_TIMEOUT);
+}
+
+// Reaping children
+void reap_children(void) {
+    int st;
+    pid_t pid;
+    
+    while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
+        for (int i = 0; i < K; i++){
+            if (jobs[i].active && jobs[i].pid == pid){
+                jobs[i].exited = 1;
+                jobs[i].status = st;	// keeping the status from waitpid()
+                finish_job(&jobs[i]);
+                break;
+            }
+        }
+    }
+}
+
+
 
 // -------------------------------- main ----------------------------------
 int main(int argc, char *argv[]){
@@ -329,6 +389,10 @@ int main(int argc, char *argv[]){
 	    }
 	    handle_line(line);
     	}
+    	
+    	// Cleaning up
+    	reap_children();
+    	check_timeouts();
     }
     
     return 0;

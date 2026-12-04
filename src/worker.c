@@ -87,12 +87,16 @@ void send_hello(void) {
 
 // Tell a server how a job ended, then send its output
 void send_report(const char *id, const char *state, const char *out, size_t len) {
-
+    char head[256];
+    snprintf(head, sizeof head, "REPORT %s %zu %s\n", id, len, state);
+    // If the header went through, send the rest
+    if (write_all(sock, head, strlen(head)) == 0 && len > 0)
+        write_all(sock, out, len);
 }
 
 // Declared early for handle_line()
 void run_job(const char *id, const char *command, int timeout);
-void cancel_job(const char *id){
+void cancel_job(const char *id);
 
 // Handle a command from the server
 void handle_line(char *line){
@@ -100,7 +104,7 @@ void handle_line(char *line){
     int timeout, off = 0;
     
     if (sscanf(line, "RUN %31s %d %n", id, &timeout, &off) == 2)
-        // Run job here: run_job(id, line + off, timeout);
+        run_job(id, line + off, timeout);
     else if (sscanf(line, "CANCEL %31s", id) == 1)
         cancel_job(id);
 }
@@ -132,12 +136,12 @@ void decide_state(struct job *j, char *state, size_t size) {
     else if (WIFSIGNALED(j->status))
         snprintf(state, size, "KILLED SIGNAL %d", WTERMSIG(j->status));
     else
-        snprintf(state, size, "KILLED SIGNAL 0");     /* should not happen */
+        snprintf(state, size, "KILLED SIGNAL 0");
 }
 
 // ----------------------------------- RUNNING A JOB -------------------------------
 void run_job(const char *id, const char *command, int timeout){
-    struct job *j = null;
+    struct job *j = NULL;
     // Finding a free slot
     for (int i=0; i < K; i++){
     	if (!jobs[i].active){
@@ -280,6 +284,23 @@ void reap_children(void) {
 }
 
 
+void shutdown_all(void){
+    // Killing everyone
+    for (int i = 0; i < K; i++)
+        if (jobs[i].active)
+            kill(-jobs[i].pid, SIGKILL);
+    // Collecting and Reporting
+    for (int i = 0; i < K; i++) {
+        if (jobs[i].active) {
+            int st;
+            if (waitpid(jobs[i].pid, &st, 0) > 0) {
+                jobs[i].exited = 1;
+                jobs[i].status = st;
+            }
+            finish_job(&jobs[i]);
+        }
+    }
+}
 
 // -------------------------------- main ----------------------------------
 int main(int argc, char *argv[]){
@@ -312,7 +333,7 @@ int main(int argc, char *argv[]){
     
     // Changing the property of a socket so that the worker can exit if the server can not be reached within a second and write() does not wait forever
     struct timeval tv = {1, 0};
-    setsockpot(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     
     // The conncetion confirmation
     printf("worker: connected to %s:%s, K=%d\n", argv[1], argv[2], K);
@@ -340,7 +361,7 @@ int main(int argc, char *argv[]){
         // Loop to set up pollfd for all active jobs
         for(int i = 0; i < K; i++){
        	    if(jobs[i].active){
-       	    	if(jobs[i].out_fd = 0){
+       	    	if(jobs[i].out_fd >= 0){
        	    	    pfds[np].fd = jobs[i].out_fd;
        	    	    pfds[np].events = POLLIN;
        	    	    slot_of[np] = i;
@@ -385,7 +406,7 @@ int main(int argc, char *argv[]){
 	if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)){
 	    char line[8192];
 	    if (read_line(sock, line, sizeof line) == 0){	// 0 = the server hung up
- 	   	 // Shut everything down ---------------------------------------------------
+ 	   	 shutdown_all();
 	    }
 	    handle_line(line);
     	}
@@ -395,5 +416,6 @@ int main(int argc, char *argv[]){
     	check_timeouts();
     }
     
+    close(sock);
     return 0;
 }

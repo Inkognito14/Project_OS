@@ -13,6 +13,9 @@
 /* Default team prefix (change to your team number, e.g., "T12") */
 #define DEFAULT_TEAM_ID "T1"
 
+/* Default journal filename in the server's working directory (Details 2 §2) */
+#define DEFAULT_JOURNAL_PATH "jobs.log"
+
 /* Aging interval in seconds for Priority-with-Aging policy:
  * every AGING_INTERVAL_SEC seconds spent in QUEUED adds +1 effective priority. */
 #define AGING_INTERVAL_SEC 5
@@ -50,15 +53,19 @@ typedef struct {
     int             next_seq;          /* Next sequence number to issue (never reused) */
     SchedPolicy     policy;            /* Active scheduling policy */
     char            team_id[16];       /* Team prefix for job IDs */
-    pthread_mutex_t lock;              /* Protects all fields of the job table */
+    int             jfd;               /* Open journal file descriptor (-1 if disabled) */
+    pthread_mutex_t lock;              /* Synchronizes job table updates and journal writes */
     pthread_cond_t  cond;              /* Signaled on new queued job or shutdown */
     int             shutdown;          /* Set to 1 on SIGTERM */
 } Scheduler;
 
-/* Initialize scheduler state, mutex, and condition variable. */
+/* Initialize scheduler state, mutex, and condition variable (jfd = -1). */
 int  scheduler_init(Scheduler *s, SchedPolicy policy, const char *team_id);
 
-/* Destroy scheduler synchronization primitives on shutdown. */
+/* Replay existing journal, requeue previously RUNNING jobs, and open journal for append. */
+int  scheduler_recover_from_journal(Scheduler *s, const char *journal_path);
+
+/* Close journal descriptor and destroy synchronization primitives on shutdown. */
 void scheduler_destroy(Scheduler *s);
 
 /* Mark scheduler as shutting down and wake any waiting threads. */
@@ -67,29 +74,29 @@ void scheduler_signal_shutdown(Scheduler *s);
 /* Return human-readable name of the active scheduling policy. */
 const char *scheduler_policy_name(SchedPolicy policy);
 
-/* Validate and insert a new QUEUED job into the synchronized table. */
+/* Journal a SUBMIT record and insert a new QUEUED job into the synchronized table. */
 int  scheduler_submit(Scheduler *s, const char *cmd, int timeout, int priority,
                       char *out_id, size_t out_id_size);
 
-/* Thread-safe single entry point for changing a job's state. */
+/* Centralized journal-aware entry point for changing a job's state. */
 int  scheduler_set_state(Scheduler *s, const char *id, JobState new_state,
                          int code_or_sig, int worker_id);
 
-/* Select the next QUEUED job by policy, mark it RUNNING, and return a copy. */
+/* Select the next QUEUED job by policy, journal RUNNING, and return a copy. */
 int  scheduler_dispatch_next(Scheduler *s, int worker_id, Job *out_job,
                              int *out_eff_priority, long *out_wait_sec);
 
 /* Format a job's current status string (or "<id> UNKNOWN" if not found). */
 int  scheduler_format_status(Scheduler *s, const char *id, char *buf, size_t size);
 
-/* Cancel a QUEUED or RUNNING job; reports if it was running or already finished. */
+/* Cancel a QUEUED or RUNNING job (journaled); reports running/finished status. */
 int  scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
                       int *out_worker_id, int *out_already_finished);
 
 /* Check whether a job exists and has reached a terminal state. */
 int  scheduler_is_finished(Scheduler *s, const char *id, int *out_found);
 
-/* Move all RUNNING jobs assigned to a disconnected worker back to QUEUED. */
+/* Move all RUNNING jobs assigned to a disconnected worker back to QUEUED (journaled). */
 void scheduler_requeue_worker_jobs(Scheduler *s, int worker_id);
 
 /* Serialize a job submission into a single-line journal entry. */
@@ -102,7 +109,7 @@ void scheduler_format_state_line(const char *id, JobState state, int code_or_sig
 /* Replay one journal line into memory during startup without writing to disk. */
 int  scheduler_apply_journal_line(Scheduler *s, const char *line);
 
-/* Requeue all jobs left in RUNNING state after replaying the journal. */
+/* Reset any RUNNING jobs to QUEUED after replaying the journal on startup. */
 void scheduler_requeue_all_running(Scheduler *s);
 
 #endif /* SCHEDULER_H */

@@ -1,8 +1,14 @@
 #include "scheduler.h"
+#include "journal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#ifndef JOURNAL_LINE
+#define JOURNAL_LINE 4096
+#endif
 
 /* Find a job by ID in the table (caller must hold s->lock). */
 static Job *find_job_locked(Scheduler *s, const char *id) {
@@ -14,7 +20,7 @@ static Job *find_job_locked(Scheduler *s, const char *id) {
     return NULL;
 }
 
-/* Return 1 if the job state is final (cannot transition further). */
+/* Return 1 if the job state is final (finished jobs are never dispatched again). */
 static int is_terminal_state(JobState st) {
     return st == JOB_DONE || st == JOB_KILLED_TIMEOUT ||
            st == JOB_KILLED_SIGNAL || st == JOB_CANCELLED;
@@ -29,12 +35,13 @@ const char *scheduler_policy_name(SchedPolicy policy) {
     }
 }
 
-/* Initialize the job table, sequence counter, policy, and sync primitives. */
+/* Initialize the job table, sequence counter, policy, journal fd, and sync primitives. */
 int scheduler_init(Scheduler *s, SchedPolicy policy, const char *team_id) {
     memset(s, 0, sizeof(*s));
     s->count = 0;
     s->next_seq = 1;
     s->policy = policy;
+    s->jfd = -1;
     s->shutdown = 0;
 
     if (team_id && team_id[0] != '\0') {
@@ -53,8 +60,12 @@ int scheduler_init(Scheduler *s, SchedPolicy policy, const char *team_id) {
     return 0;
 }
 
-/* Release the scheduler's mutex and condition variable. */
+/* Close the journal file descriptor and release synchronization primitives. */
 void scheduler_destroy(Scheduler *s) {
+    if (s->jfd >= 0) {
+        close(s->jfd);
+        s->jfd = -1;
+    }
     pthread_cond_destroy(&s->cond);
     pthread_mutex_destroy(&s->lock);
 }
@@ -98,14 +109,22 @@ void scheduler_format_state_line(const char *id, JobState state, int code_or_sig
     }
 }
 
-/* Single internal state mutator (caller holds s->lock).
- * Part 2 hook: call journal_append(jfd, line) here before updating job->state. */
+/* Centralized journal-aware state mutator (caller must hold s->lock).
+ * Writes the STATE line to jobs.log first; if journal_append fails, memory is unchanged. */
 static int set_state_locked(Scheduler *s, Job *job, JobState new_state,
                             int code_or_sig, int worker_id) {
-    (void)s;
     if (!job) {
         return -1;
     }
+
+    if (s->jfd >= 0) {
+        char line[JOURNAL_LINE];
+        scheduler_format_state_line(job->id, new_state, code_or_sig, line, sizeof(line));
+        if (journal_append(s->jfd, line) != 0) {
+            return -1;
+        }
+    }
+
     job->state = new_state;
     if (new_state == JOB_DONE || new_state == JOB_KILLED_SIGNAL) {
         job->exit_code = code_or_sig;
@@ -121,7 +140,7 @@ static int set_state_locked(Scheduler *s, Job *job, JobState new_state,
     return 0;
 }
 
-/* Thread-safe wrapper to change a job's state by ID. */
+/* Thread-safe wrapper around the centralized journal-aware state manager. */
 int scheduler_set_state(Scheduler *s, const char *id, JobState new_state,
                         int code_or_sig, int worker_id) {
     pthread_mutex_lock(&s->lock);
@@ -134,7 +153,7 @@ int scheduler_set_state(Scheduler *s, const char *id, JobState new_state,
     return rc;
 }
 
-/* Add a new job to the table as QUEUED and assign its unique team-prefixed ID. */
+/* Journal SUBMIT first while holding s->lock, then commit the new QUEUED job to memory. */
 int scheduler_submit(Scheduler *s, const char *cmd, int timeout, int priority,
                      char *out_id, size_t out_id_size) {
     if (!cmd || cmd[0] == '\0' || timeout < 1) {
@@ -149,22 +168,33 @@ int scheduler_submit(Scheduler *s, const char *cmd, int timeout, int priority,
         return -1;
     }
 
-    Job *job = &s->jobs[s->count];
-    memset(job, 0, sizeof(*job));
-    job->seq = s->next_seq++;
-    snprintf(job->id, sizeof(job->id), "%s-%d", s->team_id, job->seq);
-    snprintf(job->cmd, sizeof(job->cmd), "%s", cmd);
-    job->timeout = timeout;
-    job->priority = priority;
-    job->worker_id = -1;
-    job->enqueue_time = time(NULL);
+    /* Prepare job record before committing so failed journal writes leave table clean */
+    Job candidate;
+    memset(&candidate, 0, sizeof(candidate));
+    candidate.seq = s->next_seq;
+    snprintf(candidate.id, sizeof(candidate.id), "%s-%d", s->team_id, candidate.seq);
+    snprintf(candidate.cmd, sizeof(candidate.cmd), "%s", cmd);
+    candidate.timeout = timeout;
+    candidate.priority = priority;
+    candidate.state = JOB_QUEUED;
+    candidate.worker_id = -1;
+    candidate.enqueue_time = time(NULL);
 
-    /* Part 2 hook: append SUBMIT line to journal before committing */
-    set_state_locked(s, job, JOB_QUEUED, 0, -1);
-    s->count++;
+    /* Write-ahead to journal before mutating table or answering client */
+    if (s->jfd >= 0) {
+        char line[JOURNAL_LINE];
+        scheduler_format_submit_line(&candidate, line, sizeof(line));
+        if (journal_append(s->jfd, line) != 0) {
+            pthread_mutex_unlock(&s->lock);
+            return -1;
+        }
+    }
+
+    s->jobs[s->count++] = candidate;
+    s->next_seq++;
 
     if (out_id && out_id_size > 0) {
-        snprintf(out_id, out_id_size, "%s", job->id);
+        snprintf(out_id, out_id_size, "%s", candidate.id);
     }
 
     pthread_cond_broadcast(&s->cond);
@@ -182,7 +212,7 @@ static int compute_effective_priority(const Job *job, time_t now, long *out_wait
     return job->priority + aging_boost;
 }
 
-/* Select the next QUEUED job using FIFO or Priority-with-Aging and mark it RUNNING. */
+/* Select the next QUEUED job (ignoring finished/running jobs) and journal RUNNING. */
 int scheduler_dispatch_next(Scheduler *s, int worker_id, Job *out_job,
                             int *out_eff_priority, long *out_wait_sec) {
     pthread_mutex_lock(&s->lock);
@@ -194,6 +224,7 @@ int scheduler_dispatch_next(Scheduler *s, int worker_id, Job *out_job,
 
     for (int i = 0; i < s->count; i++) {
         Job *j = &s->jobs[i];
+        /* Only QUEUED jobs are eligible; finished and RUNNING jobs are never dispatched */
         if (j->state != JOB_QUEUED) {
             continue;
         }
@@ -225,7 +256,10 @@ int scheduler_dispatch_next(Scheduler *s, int worker_id, Job *out_job,
     }
 
     Job *chosen = &s->jobs[best_idx];
-    set_state_locked(s, chosen, JOB_RUNNING, 0, worker_id);
+    if (set_state_locked(s, chosen, JOB_RUNNING, 0, worker_id) != 0) {
+        pthread_mutex_unlock(&s->lock);
+        return 0;
+    }
 
     if (out_job) {
         *out_job = *chosen;
@@ -275,7 +309,7 @@ int scheduler_format_status(Scheduler *s, const char *id, char *buf, size_t size
     return 1;
 }
 
-/* Cancel a QUEUED or RUNNING job; returns 0 if UNKNOWN, 1 if found. */
+/* Cancel a QUEUED or RUNNING job via centralized state manager; returns 0 if UNKNOWN. */
 int scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
                      int *out_worker_id, int *out_already_finished) {
     if (out_was_running)      *out_was_running = 0;
@@ -295,12 +329,19 @@ int scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
         return 1;
     }
 
-    if (job->state == JOB_RUNNING) {
-        if (out_was_running) *out_was_running = 1;
-        if (out_worker_id)   *out_worker_id = job->worker_id;
+    int was_running = (job->state == JOB_RUNNING);
+    int wid = job->worker_id;
+
+    if (set_state_locked(s, job, JOB_CANCELLED, 0, -1) != 0) {
+        pthread_mutex_unlock(&s->lock);
+        return -1;
     }
 
-    set_state_locked(s, job, JOB_CANCELLED, 0, -1);
+    if (was_running) {
+        if (out_was_running) *out_was_running = 1;
+        if (out_worker_id)   *out_worker_id = wid;
+    }
+
     pthread_mutex_unlock(&s->lock);
     return 1;
 }
@@ -320,14 +361,15 @@ int scheduler_is_finished(Scheduler *s, const char *id, int *out_found) {
     return fin;
 }
 
-/* Return all RUNNING jobs owned by a disconnected worker back to QUEUED. */
+/* Return all RUNNING jobs owned by a disconnected worker back to QUEUED (journaled). */
 void scheduler_requeue_worker_jobs(Scheduler *s, int worker_id) {
     pthread_mutex_lock(&s->lock);
     int requeued = 0;
     for (int i = 0; i < s->count; i++) {
         if (s->jobs[i].state == JOB_RUNNING && s->jobs[i].worker_id == worker_id) {
-            set_state_locked(s, &s->jobs[i], JOB_QUEUED, 0, -1);
-            requeued = 1;
+            if (set_state_locked(s, &s->jobs[i], JOB_QUEUED, 0, -1) == 0) {
+                requeued = 1;
+            }
         }
     }
     if (requeued) {
@@ -336,7 +378,7 @@ void scheduler_requeue_worker_jobs(Scheduler *s, int worker_id) {
     pthread_mutex_unlock(&s->lock);
 }
 
-/* Apply a single journal line to in-memory state during recovery (no disk writes). */
+/* Apply a single journal line to in-memory state during startup replay (no disk writes). */
 int scheduler_apply_journal_line(Scheduler *s, const char *line) {
     if (!line || line[0] == '\0') return -1;
 
@@ -401,7 +443,7 @@ int scheduler_apply_journal_line(Scheduler *s, const char *line) {
     return -1;
 }
 
-/* Reset any RUNNING jobs to QUEUED after replaying jobs.log on server startup. */
+/* Reset any RUNNING jobs to QUEUED after replaying jobs.log so they run from the start. */
 void scheduler_requeue_all_running(Scheduler *s) {
     pthread_mutex_lock(&s->lock);
     for (int i = 0; i < s->count; i++) {
@@ -412,4 +454,31 @@ void scheduler_requeue_all_running(Scheduler *s) {
         }
     }
     pthread_mutex_unlock(&s->lock);
+}
+
+/* Replay journal_path into memory, requeue interrupted RUNNING jobs, and open for append. */
+int scheduler_recover_from_journal(Scheduler *s, const char *journal_path) {
+    const char *path = (journal_path && journal_path[0] != '\0')
+                       ? journal_path
+                       : DEFAULT_JOURNAL_PATH;
+
+    /* Step 1: Replay existing journal lines without writing back to disk */
+    int rfd = journal_read_open(path);
+    if (rfd >= 0) {
+        char line[JOURNAL_LINE];
+        while (journal_next(rfd, line, sizeof(line)) == 1) {
+            scheduler_apply_journal_line(s, line);
+        }
+        journal_read_close(rfd);
+    }
+
+    /* Step 2: Reschedule any jobs that were RUNNING when the server crashed */
+    scheduler_requeue_all_running(s);
+
+    /* Step 3: Open journal for appending (trims any half-written last line) */
+    pthread_mutex_lock(&s->lock);
+    s->jfd = journal_open(path);
+    int ok = (s->jfd >= 0) ? 0 : -1;
+    pthread_mutex_unlock(&s->lock);
+    return ok;
 }

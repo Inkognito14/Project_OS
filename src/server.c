@@ -157,7 +157,7 @@ static int send_worker_line(WorkerConn *w, const char *line) {
     return rc;
 }
 
-/* Save captured job output to out/<id>.out before marking the job finished. */
+/* Save captured job output to out/<id>.out before journaling the finished state. */
 static void save_job_output(const char *id, const char *data, size_t len) {
     mkdir("out", 0755);
     char path[256];
@@ -167,6 +167,8 @@ static void save_job_output(const char *id, const char *data, size_t len) {
     if (len > 0) {
         fwrite(data, 1, len, fp);
     }
+    fflush(fp);
+    fsync(fileno(fp));
     fclose(fp);
 }
 
@@ -362,6 +364,7 @@ static void handle_worker_session(int fd, int k_slots, const char *ip, int port)
                         break;
                     }
                 }
+                /* Write output file to disk BEFORE journaling the finished state */
                 save_job_output(id, out_buf ? out_buf : "", out_len);
                 free(out_buf);
 
@@ -381,7 +384,7 @@ static void handle_worker_session(int fd, int k_slots, const char *ip, int port)
     unregister_worker(w);
 }
 
-/* Parse SUBMIT <timeout> [priority] <cmd>, enqueue the job, and trigger dispatch. */
+/* Parse SUBMIT <timeout> [priority] <cmd>, journal + enqueue, and trigger dispatch. */
 static void handle_submit_cmd(int fd, const char *args) {
     int timeout = 0;
     int priority = 0;
@@ -421,7 +424,7 @@ static void handle_submit_cmd(int fd, const char *args) {
 
     char id[MAX_ID_LEN];
     if (scheduler_submit(&g_sched, cmd, timeout, priority, id, sizeof(id)) != 0) {
-        send_line(fd, "ERROR job queue full");
+        send_line(fd, "ERROR submit failed");
         return;
     }
 
@@ -444,7 +447,7 @@ static void handle_status_cmd(int fd, const char *args) {
     send_line(fd, resp);
 }
 
-/* Handle CANCEL <id>, update job state, and notify the worker if job was running. */
+/* Handle CANCEL <id>, journal cancellation, and notify the worker if running. */
 static void handle_cancel_cmd(int fd, const char *args) {
     char id[MAX_ID_LEN];
     if (sscanf(args, "%31s", id) != 1) {
@@ -456,6 +459,10 @@ static void handle_cancel_cmd(int fd, const char *args) {
     int found = scheduler_cancel(&g_sched, id, &was_running, &worker_id, &already_finished);
 
     char resp[128];
+    if (found < 0) {
+        send_line(fd, "ERROR journal write failed");
+        return;
+    }
     if (!found) {
         snprintf(resp, sizeof(resp), "%s UNKNOWN", id);
         send_line(fd, resp);
@@ -570,7 +577,7 @@ static int create_listen_socket(int port) {
         return -1;
     }
 
-    /* Allow immediate server restart on the same port after SIGTERM */
+    /* Allow immediate server restart on the same port after SIGTERM or crash */
     int opt = 1;
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
         perror("setsockopt(SO_REUSEADDR)");
@@ -598,7 +605,7 @@ static int create_listen_socket(int port) {
     return fd;
 }
 
-/* Parse CLI args, set signal handlers, accept connections, and shut down cleanly. */
+/* Parse CLI args, replay jobs.log before listening, accept connections, and shut down. */
 int main(int argc, char *argv[]) {
     /* Line-buffer stdout so every event log flushes immediately */
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -633,6 +640,13 @@ int main(int argc, char *argv[]) {
     const char *team_id = getenv("TEAM_ID");
     if (scheduler_init(&g_sched, policy, team_id) != 0) {
         fprintf(stderr, "server: failed to initialize scheduler\n");
+        return 1;
+    }
+
+    /* Replay jobs.log, requeue interrupted RUNNING jobs, and open journal BEFORE listen() */
+    if (scheduler_recover_from_journal(&g_sched, DEFAULT_JOURNAL_PATH) != 0) {
+        fprintf(stderr, "server: failed to open journal '%s'\n", DEFAULT_JOURNAL_PATH);
+        scheduler_destroy(&g_sched);
         return 1;
     }
 

@@ -171,9 +171,9 @@ import socket, sys
 port = int(sys.argv[1])
 for _ in range(100):
     s = socket.create_connection(("127.0.0.1", port), timeout=5)
-    s.sendall(b"STATUS T1-99999\n")
+    s.sendall(b"STATUS T03-99999\n")
     resp = s.makefile("r").readline().strip()
-    assert resp == "T1-99999 UNKNOWN", f"Unexpected: {resp}"
+    assert resp == "T03-99999 UNKNOWN", f"Unexpected: {resp}"
     s.close()
 PYEOF
 sleep 0.4

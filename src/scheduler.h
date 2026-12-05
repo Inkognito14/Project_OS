@@ -11,7 +11,7 @@
 #define MAX_STATE_LEN   64
 
 /* Default team prefix (change to your team number, e.g., "T12") */
-#define DEFAULT_TEAM_ID "T1"
+#define DEFAULT_TEAM_ID "T03"
 
 /* Default journal filename in the server's working directory (Details 2 §2) */
 #define DEFAULT_JOURNAL_PATH "jobs.log"

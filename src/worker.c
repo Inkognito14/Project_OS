@@ -81,14 +81,14 @@ void on_signal(int sig) {
 // Sends a message to the server stating how many jobs the worker can run at once
 void send_hello(void) {
     char buf[64];
-    snprintf(buf, sizeof buf, "HELLO %d\n", K);
+    snprintf(buf, sizeof buf, "WORKER %d\n", K);
     write_all(sock, buf, strlen(buf));
 }
 
 // Tell a server how a job ended, then send its output
 void send_report(const char *id, const char *state, const char *out, size_t len) {
     char head[256];
-    snprintf(head, sizeof head, "REPORT %s %zu %s\n", id, len, state);
+    snprintf(head, sizeof head, "REPORT %s %s %zu\n", id, state, len);
     // If the header went through, send the rest
     if (write_all(sock, head, strlen(head)) == 0 && len > 0)
         write_all(sock, out, len);
@@ -122,6 +122,12 @@ void read_output(struct job *j) {
     	    memcpy(j->out + j->out_len, buf, take);	// Apends what's in the buffer to the end of j->out
     	    j->out_len += take;
     	}
+    }
+    
+    // Closing the pipe at end of file
+    if (n == 0){
+    	close(j->out_fd);
+    	j->out_fd = -1;
     }
 }
 
@@ -385,7 +391,12 @@ int main(int argc, char *argv[]){
         
         // poll() returns when an fd is ready, a signal comes, or time is up
         poll(pfds, np, wait_ms);
-        // ----------------------------------------------------------------------------------->
+        
+        // SIGTERM: kill everything, report it, and leave
+	if (got_term) {
+    	    shutdown_all();
+    	    break;
+	}
     
     	// Reacting to whatever woke us up
     	// if the signal poked the self-pipe then empty it, otherwise poll() would wake up forever
@@ -398,7 +409,7 @@ int main(int argc, char *argv[]){
     	    if(pfds[k].revents & (POLLIN | POLLHUP)){
     	    	struct job *j = &jobs[slot_of[k]];
     	    	if (j->active && j->out_fd >= 0)
-            	    read_output(j);	// This will close the pipe at end-of-file
+            	    read_output(j);	// read_output closes the pipe at end-of-file
     	    }
     	}
     
@@ -407,6 +418,7 @@ int main(int argc, char *argv[]){
 	    char line[8192];
 	    if (read_line(sock, line, sizeof line) == 0){	// 0 = the server hung up
  	   	 shutdown_all();
+ 	   	 break;
 	    }
 	    handle_line(line);
     	}

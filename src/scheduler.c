@@ -117,6 +117,12 @@ static int set_state_locked(Scheduler *s, Job *job, JobState new_state,
         return -1;
     }
 
+    /* A finished job never changes again: a late worker REPORT must not overwrite
+     * CANCELLED, and a duplicate REPORT must not add a second line to the journal. */
+    if (is_terminal_state(job->state)) {
+        return 0;
+    }
+
     if (s->jfd >= 0) {
         char line[JOURNAL_LINE];
         scheduler_format_state_line(job->id, new_state, code_or_sig, line, sizeof(line));
@@ -159,6 +165,11 @@ int scheduler_submit(Scheduler *s, const char *cmd, int timeout, int priority,
     if (!cmd || cmd[0] == '\0' || timeout < 1) {
         return -1;
     }
+    /* One journal record = one line of at most 4095 bytes: refuse commands that
+     * would not fit (or that contain a newline) instead of journalling a cut line. */
+    if (strlen(cmd) >= MAX_CMD_LEN || strchr(cmd, '\n') || strchr(cmd, '\r')) {
+        return -1;
+    }
     if (priority < 0) priority = 0;
     if (priority > 9) priority = 9;
 
@@ -184,7 +195,7 @@ int scheduler_submit(Scheduler *s, const char *cmd, int timeout, int priority,
     if (s->jfd >= 0) {
         char line[JOURNAL_LINE];
         scheduler_format_submit_line(&candidate, line, sizeof(line));
-        if (journal_append(s->jfd, line) != 0) {
+        if (strlen(line) >= JOURNAL_LINE - 1 || journal_append(s->jfd, line) != 0) {
             pthread_mutex_unlock(&s->lock);
             return -1;
         }
@@ -387,7 +398,8 @@ int scheduler_apply_journal_line(Scheduler *s, const char *line) {
         char id[MAX_ID_LEN];
         int timeout = 0, priority = 0, consumed = 0;
         if (sscanf(line + 7, "%31s %d %d %n", id, &timeout, &priority, &consumed) >= 3 &&
-            consumed > 0 && s->count < MAX_JOBS) {
+            consumed > 0 && timeout >= 1 && s->count < MAX_JOBS &&
+            find_job_locked(s, id) == NULL) {
             const char *cmd = line + 7 + consumed;
             Job *job = &s->jobs[s->count++];
             memset(job, 0, sizeof(*job));

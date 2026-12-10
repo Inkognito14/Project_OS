@@ -368,7 +368,9 @@ static void handle_worker_session(int fd, int k_slots, const char *ip, int port)
                 save_job_output(id, out_buf ? out_buf : "", out_len);
                 free(out_buf);
 
-                scheduler_set_state(&g_sched, id, final_state, code_or_sig, -1);
+                if (scheduler_set_state(&g_sched, id, final_state, code_or_sig, -1) != 0) {
+                    fprintf(stderr, "server: cannot journal final state of %s\n", id);
+                }
 
                 char status_str[128];
                 scheduler_format_status(&g_sched, id, status_str, sizeof(status_str));

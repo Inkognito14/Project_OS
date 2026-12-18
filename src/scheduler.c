@@ -152,7 +152,7 @@ int scheduler_set_state(Scheduler *s, const char *id, JobState new_state,
     pthread_mutex_lock(&s->lock);
     Job *job = find_job_locked(s, id);
     int rc = set_state_locked(s, job, new_state, code_or_sig, worker_id);
-    if (rc == 0 && new_state == JOB_QUEUED) {
+    if (rc == 0) {
         pthread_cond_broadcast(&s->cond);
     }
     pthread_mutex_unlock(&s->lock);
@@ -320,6 +320,28 @@ int scheduler_format_status(Scheduler *s, const char *id, char *buf, size_t size
     return 1;
 }
 
+int scheduler_worker_id(Scheduler *s, const char *id) {
+    pthread_mutex_lock(&s->lock);
+    Job *job = find_job_locked(s, id);
+    int wid = job && job->state == JOB_RUNNING ? job->worker_id : -1;
+    pthread_mutex_unlock(&s->lock);
+    return wid;
+}
+
+int scheduler_wait_cancel(Scheduler *s, const char *id) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 2;
+    pthread_mutex_lock(&s->lock);
+    Job *job = find_job_locked(s, id);
+    while (job && job->state == JOB_RUNNING && !s->shutdown) {
+        if (pthread_cond_timedwait(&s->cond, &s->lock, &deadline) != 0) break;
+    }
+    int result = !job || !is_terminal_state(job->state) ? -1 : job->state == JOB_CANCELLED;
+    pthread_mutex_unlock(&s->lock);
+    return result;
+}
+
 /* Cancel a QUEUED or RUNNING job via centralized state manager; returns 0 if UNKNOWN. */
 int scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
                      int *out_worker_id, int *out_already_finished) {
@@ -343,7 +365,7 @@ int scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
     int was_running = (job->state == JOB_RUNNING);
     int wid = job->worker_id;
 
-    if (set_state_locked(s, job, JOB_CANCELLED, 0, -1) != 0) {
+    if (!was_running && set_state_locked(s, job, JOB_CANCELLED, 0, -1) != 0) {
         pthread_mutex_unlock(&s->lock);
         return -1;
     }

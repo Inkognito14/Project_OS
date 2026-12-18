@@ -156,7 +156,7 @@ int main(int argc, char *argv[])
             return 2;
         }
 
-        if (!is_number(argv[5]) || argv[4][0] == '\0') {
+        if (!is_number(argv[5]) || argv[4][0] == '\0' || strpbrk(argv[4], "\r\n")) {
             fprintf(stderr, "client: wrong timeout or empty command\n");
             return 2;
         }
@@ -230,10 +230,10 @@ int main(int argc, char *argv[])
     /* FETCH has a header first, then the output bytes. */
     if (strcmp(argv[3], "fetch") == 0) {
         if (strncmp(answer, "OK ", 3) == 0) {
-            int bytes;
+            long bytes;
             char buffer[1024];
 
-            bytes = atoi(answer + 3);
+            bytes = strtol(answer + 3, NULL, 10);
             if (bytes < 0) {
                 fprintf(stderr, "client: wrong fetch answer\n");
                 close(sock);
@@ -241,9 +241,7 @@ int main(int argc, char *argv[])
             }
 
             while (bytes > 0) {
-                int part = bytes;
-                if (part > 1024)
-                    part = 1024;
+                int part = bytes > 1024 ? 1024 : (int)bytes;
 
                 if (receive_data(sock, buffer, part) < 0) {
                     fprintf(stderr, "client: cannot receive output\n");
@@ -261,7 +259,7 @@ int main(int argc, char *argv[])
             }
         }
         else {
-            fprintf(stderr, "%s\n", answer);
+            fprintf(strstr(answer, " UNKNOWN") ? stdout : stderr, "%s\n", answer);
             close(sock);
             if (strstr(answer, "NOT FINISHED") != NULL)
                 return 1;

@@ -89,6 +89,9 @@ int  scheduler_dispatch_next(Scheduler *s, int worker_id, Job *out_job,
 /* Format a job's current status string (or "<id> UNKNOWN" if not found). */
 int  scheduler_format_status(Scheduler *s, const char *id, char *buf, size_t size);
 
+int scheduler_worker_id(Scheduler *s, const char *id);
+int scheduler_wait_cancel(Scheduler *s, const char *id);
+
 /* Cancel a QUEUED or RUNNING job (journaled); reports running/finished status. */
 int  scheduler_cancel(Scheduler *s, const char *id, int *out_was_running,
                       int *out_worker_id, int *out_already_finished);

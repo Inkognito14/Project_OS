@@ -3,15 +3,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PORT=5055
-LOG_FILE="/tmp/test_server_$$.log"
+TEST_DIR=$(mktemp -d)
+LOG_FILE="$TEST_DIR/server.log"
+cp -R src Makefile "$TEST_DIR/"
+cd "$TEST_DIR"
 
 cleanup() {
     if [[ -n "${SRV_PID:-}" ]] && kill -0 "$SRV_PID" 2>/dev/null; then
         kill -TERM "$SRV_PID" 2>/dev/null || true
         wait "$SRV_PID" 2>/dev/null || true
     fi
-    rm -f "$LOG_FILE" jobs.log
-    rm -rf out
+    rm -rf -- "$TEST_DIR"
 }
 trap cleanup EXIT
 

@@ -40,6 +40,7 @@ static volatile sig_atomic_t g_running = 1;
 static Scheduler             g_sched;
 static WorkerConn            g_workers[MAX_WORKERS];
 static pthread_mutex_t       g_workers_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t       dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
 static int                   g_next_worker_id = 1;
 
 /* Signal handler for SIGTERM/SIGINT: triggers graceful server shutdown. */
@@ -158,18 +159,26 @@ static int send_worker_line(WorkerConn *w, const char *line) {
 }
 
 /* Save captured job output to out/<id>.out before journaling the finished state. */
-static void save_job_output(const char *id, const char *data, size_t len) {
+static int save_job_output(const char *id, int fd, size_t len) {
     mkdir("out", 0755);
     char path[256];
     snprintf(path, sizeof(path), "out/%s.out", id);
     FILE *fp = fopen(path, "wb");
-    if (!fp) return;
-    if (len > 0) {
-        fwrite(data, 1, len, fp);
+    if (!fp) return -1;
+    char buf[16384];
+    int rc = 0;
+    while (len) {
+        size_t part = len < sizeof(buf) ? len : sizeof(buf);
+        if (read_exact(fd, buf, part) < 0 || fwrite(buf, 1, part, fp) != part) {
+            rc = -1;
+            break;
+        }
+        len -= part;
     }
-    fflush(fp);
-    fsync(fileno(fp));
-    fclose(fp);
+    if (fflush(fp) || fsync(fileno(fp))) rc = -1;
+    if (fclose(fp)) rc = -1;
+    if (rc) unlink(path);
+    return rc;
 }
 
 /* Select the active worker with the most free slots and reserve one slot atomically. */
@@ -201,7 +210,7 @@ static void release_worker_slot(WorkerConn *w) {
 }
 
 /* Dispatch QUEUED jobs to workers with free slots while respecting each worker's K. */
-static void dispatch_available_jobs(void) {
+static void dispatch_locked(void) {
     for (;;) {
         WorkerConn *target = reserve_worker_slot();
         if (!target) {
@@ -232,6 +241,12 @@ static void dispatch_available_jobs(void) {
     }
 }
 
+static void dispatch_available_jobs(void) {
+    pthread_mutex_lock(&dispatch_lock);
+    dispatch_locked();
+    pthread_mutex_unlock(&dispatch_lock);
+}
+
 /* Register a new worker with capacity K in the worker pool. */
 static WorkerConn *register_worker(int fd, int k_slots) {
     if (k_slots < 1) k_slots = 1;
@@ -255,6 +270,7 @@ static WorkerConn *register_worker(int fd, int k_slots) {
 
 /* Remove a disconnected worker, requeue its RUNNING jobs, and dispatch to others. */
 static void unregister_worker(WorkerConn *w) {
+    pthread_mutex_lock(&dispatch_lock);
     int wid = w->id;
     pthread_mutex_lock(&g_workers_lock);
     w->active = 0;
@@ -265,6 +281,7 @@ static void unregister_worker(WorkerConn *w) {
     pthread_mutex_unlock(&g_workers_lock);
 
     scheduler_requeue_worker_jobs(&g_sched, wid);
+    pthread_mutex_unlock(&dispatch_lock);
     if (g_running) {
         dispatch_available_jobs();
     }
@@ -298,14 +315,18 @@ static void notify_worker_cancel(int worker_id, const char *job_id) {
 
 /* Handle a persistent worker connection: register K, receive REPORTs, free slots. */
 static void handle_worker_session(int fd, int k_slots, const char *ip, int port) {
+    pthread_mutex_lock(&dispatch_lock);
     WorkerConn *w = register_worker(fd, k_slots);
     if (!w) {
+        pthread_mutex_unlock(&dispatch_lock);
         send_line(fd, "ERROR too many workers");
         return;
     }
 
     printf("server: worker %d connected (%s:%d, K=%d)\n", w->id, ip, port, w->max_slots);
-    if (send_worker_line(w, "OK") < 0) {
+    int hello = send_worker_line(w, "OK");
+    pthread_mutex_unlock(&dispatch_lock);
+    if (hello < 0) {
         unregister_worker(w);
         return;
     }
@@ -356,20 +377,16 @@ static void handle_worker_session(int fd, int k_slots, const char *ip, int port)
             }
 
             if (parsed) {
-                char *out_buf = NULL;
-                if (out_len > 0) {
-                    out_buf = (char *)malloc(out_len);
-                    if (!out_buf || read_exact(fd, out_buf, out_len) < 0) {
-                        free(out_buf);
-                        break;
-                    }
-                }
+                if (scheduler_worker_id(&g_sched, id) != w->id) break;
                 /* Write output file to disk BEFORE journaling the finished state */
-                save_job_output(id, out_buf ? out_buf : "", out_len);
-                free(out_buf);
+                if (save_job_output(id, fd, out_len) != 0) {
+                    fprintf(stderr, "server: cannot save output of %s\n", id);
+                    break;
+                }
 
                 if (scheduler_set_state(&g_sched, id, final_state, code_or_sig, -1) != 0) {
                     fprintf(stderr, "server: cannot journal final state of %s\n", id);
+                    break;
                 }
 
                 char status_str[128];
@@ -458,8 +475,11 @@ static void handle_cancel_cmd(int fd, const char *args) {
     }
 
     int was_running = 0, worker_id = -1, already_finished = 0;
+    pthread_mutex_lock(&dispatch_lock);
     int found = scheduler_cancel(&g_sched, id, &was_running, &worker_id, &already_finished);
 
+    if (was_running && worker_id > 0) notify_worker_cancel(worker_id, id);
+    pthread_mutex_unlock(&dispatch_lock);
     char resp[128];
     if (found < 0) {
         send_line(fd, "ERROR journal write failed");
@@ -477,7 +497,15 @@ static void handle_cancel_cmd(int fd, const char *args) {
     }
 
     if (was_running && worker_id > 0) {
-        notify_worker_cancel(worker_id, id);
+        int result = scheduler_wait_cancel(&g_sched, id);
+        if (result <= 0) {
+            if (result < 0) send_line(fd, "ERROR cancellation unconfirmed");
+            else {
+                snprintf(resp, sizeof(resp), "%s ALREADY FINISHED", id);
+                send_line(fd, resp);
+            }
+            return;
+        }
     }
 
     printf("server: job cancelled %s\n", id);
@@ -524,11 +552,10 @@ static void handle_fetch_cmd(int fd, const char *args) {
     char header[64];
     snprintf(header, sizeof(header), "OK %ld", fsize);
     if (send_line(fd, header) == 0 && fsize > 0) {
-        char *buf = (char *)malloc((size_t)fsize);
-        if (buf) {
-            size_t rd = fread(buf, 1, (size_t)fsize, fp);
-            write_all(fd, buf, rd);
-            free(buf);
+        char buf[16384];
+        size_t rd;
+        while ((rd = fread(buf, 1, sizeof(buf), fp)) > 0) {
+            if (write_all(fd, buf, rd) < 0) break;
         }
     }
     fclose(fp);

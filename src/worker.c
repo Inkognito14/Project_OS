@@ -29,6 +29,7 @@ struct job {
     int exited;		// 1 = waitpit() already collected this job's child
     int status;		// status integer that waitpid() gave us
     char *out;		// buffer holding the captured ouptut
+    size_t capacity;
     size_t out_len;	// How many bytes of the buffer are filled in
 };
 
@@ -63,7 +64,11 @@ void set_handler(int sig, void (*handler)(int)) {
 int write_all(int fd, const char *buf, size_t len) {
     while (len > 0) {
         ssize_t n = write(fd, buf, len);	// n is how many bytes were really written
-        if (n < 0) return -1;			// catches the error, e.g. the server is gone
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            shutdown(fd, SHUT_RDWR);
+            return -1;
+        }			// catches the error, e.g. the server is gone
         buf += n;				// move forward, past what was sent
         len -= n;				// to send only what is left
     }
@@ -113,8 +118,21 @@ void handle_line(char *line){
 void read_output(struct job *j) {
     char buf[4096];
     ssize_t n;
+    int chunks = 0;
     while((n = read(j->out_fd, buf, sizeof buf)) > 0){
-    	size_t room = OUT_LIMIT - j->out_len;	// How much room left in the buffer
+        if ((size_t)n > j->capacity - j->out_len) {
+            size_t next = j->capacity ? 2 * j->capacity : OUT_LIMIT;
+            char *grown = realloc(j->out, next);
+            if (!grown) {
+                perror("realloc");
+                got_term = 1;
+                shutdown(sock, SHUT_RDWR);
+                return;
+            }
+            j->out = grown;
+            j->capacity = next;
+        }
+        size_t room = j->capacity - j->out_len;	// How much room left in the buffer
     	size_t take = n;	// How many bytes we want to take
     	if (take > room)	// Take only as much as you can fit
     	    take = room;
@@ -122,6 +140,7 @@ void read_output(struct job *j) {
     	    memcpy(j->out + j->out_len, buf, take);	// Apends what's in the buffer to the end of j->out
     	    j->out_len += take;
     	}
+        if (!j->exited && ++chunks == 64) return;
     }
     
     // Closing the pipe at end of file
@@ -163,10 +182,10 @@ void run_job(const char *id, const char *command, int timeout){
     }
     
     int p[2];
-    if (pipe(p) == -1) { perror("pipe"); return; }
+    if (pipe(p) == -1) { perror("pipe"); send_report(id, "DONE 127", "", 0); return; }
     
     pid_t pid = fork();
-    if (pid == -1) { perror("fork"); close(p[0]); close(p[1]); return; }
+    if (pid == -1) { perror("fork"); close(p[0]); close(p[1]); send_report(id, "DONE 127", "", 0); return; }
     
     // Chil becomes the job
     if(pid == 0) {
@@ -223,6 +242,7 @@ void run_job(const char *id, const char *command, int timeout){
     j->exited   = 0;
     j->status   = 0;
     j->out      = malloc(OUT_LIMIT);
+    j->capacity = j->out ? OUT_LIMIT : 0;
     j->out_len  = 0;
 }
 
@@ -347,6 +367,7 @@ int main(int argc, char *argv[]){
     
     // ---------- THE MAIN LOOP -----------------
     while (1){
+        if (got_term) { shutdown_all(); break; }
     	// Creating a list of things that poll() should watch. poll() monitors multiple file descriptors to see if I/O is possible on any of them without blocking. It is rebuilt every round because jobs come and go. It is MAX_K + 2 because first 2 entries are for sock and sig_pipe. Each poll has 'fd' - file desctiptor it monitors, 'events' - where you specify the events you care about and 'revents' - events that actually happened
     	struct pollfd pfds[MAX_K + 2];
     	

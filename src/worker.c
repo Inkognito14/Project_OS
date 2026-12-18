@@ -79,7 +79,12 @@ void on_signal(int sig) {
     int saved = errno;	// saving because write() can change errno
     
     if (sig == SIGTERM) got_term = 1;
-    write(sig_pipe[1], "x", 1);	// Writing to sig_pipe to wake up
+    ssize_t n;
+    do {
+        n = write(sig_pipe[1], "x", 1);	// Writing to sig_pipe to wake up
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+        got_term = 1;
     errno = saved;
 }
 
@@ -347,9 +352,17 @@ int main(int argc, char *argv[]){
     for (int i = 0; i < MAX_K; i++) jobs[i].out_fd = -1;
     
     // The self pipe that is made non-blocking at both ends so that the signal handler can never block and our emptying loop can never block
-    pipe(sig_pipe);
-    fcntl(sig_pipe[0], F_SETFL, O_NONBLOCK);
-    fcntl(sig_pipe[1], F_SETFL, O_NONBLOCK);
+    if (pipe(sig_pipe) == -1) {
+        perror("pipe");
+        return 1;
+    }
+    if (fcntl(sig_pipe[0], F_SETFL, O_NONBLOCK) == -1 ||
+        fcntl(sig_pipe[1], F_SETFL, O_NONBLOCK) == -1) {
+        perror("fcntl");
+        close(sig_pipe[0]);
+        close(sig_pipe[1]);
+        return 1;
+    }
     // Setting up signal handlers
     set_handler(SIGCHLD, on_signal);
     set_handler(SIGTERM, on_signal);
